@@ -1,0 +1,45 @@
+/*
+    MEASURES
+
+    Purpose:
+    Calculate Business KPIs
+
+    These measures are used to build Dashboards.
+*/
+
+-- Overview Dashboard measures
+
+Total Events = 
+SUM(MART_HOURLY[TOTAL_EVENTS])
+
+Total Purchases = 
+SUM(MART_HOURLY[PURCHASES])
+
+Total Revenue = 
+SUM(MART_HOURLY[REVENUE])
+
+Total Views = 
+SUM(MART_HOURLY[VIEWS])
+
+Add to Carts = 
+SUM(MART_HOURLY[ADD_TO_CARTS])
+
+Unique Users = 
+DISTINCTCOUNT(MART_USER[USER_ID])
+
+
+-- Product Analytics Dashboard measures
+
+Product Revenue =
+SUM(MART_PRODUCT[REVENUE])
+
+Product Purchases =
+SUM(MART_PRODUCT[PURCHASES])
+
+-- User Analytics Dashboard measures
+
+User Revenue =
+SUM(MART_USER[REVENUE])
+
+User Purchases =
+SUM(MART_USER[PURCHASES])

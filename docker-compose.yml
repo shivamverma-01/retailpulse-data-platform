@@ -1,0 +1,440 @@
+volumes:
+  kafka_data:
+  zookeeper_data:
+  zookeeper_log:
+
+services:
+
+  # -------------------------------------------------------------------
+  # POSTGRESQL Service
+  # -------------------------------------------------------------------
+  postgres:
+    image: postgres:15
+    container_name: postgres
+    environment:
+      # PostgreSQL credentials are loaded from the local .env file.
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    ports:
+      - "${POSTGRES_PORT}:5432"
+    volumes:
+      - ./sql/serving:/docker-entrypoint-initdb.d:ro # Automatically execute SQL initialization scripts when PostgreSQL initializes a new, empty data directory.
+
+    # Verify that PostgreSQL is actually accepting connections before starting the services that depend on it.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # -------------------------------------------------------------------
+  # PgAdmin Service
+  # -------------------------------------------------------------------
+  pgadmin:
+    image: dpage/pgadmin4
+    container_name: pgadmin
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_DEFAULT_EMAIL}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_DEFAULT_PASSWORD}
+    ports:
+      - "5050:80"
+  
+  # -------------------------------------------------------------------
+  # DBT Service
+  # -------------------------------------------------------------------
+  dbt:
+    build:
+      context: .
+      dockerfile: ./dbt/Dockerfile
+    container_name: dbt
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8081:8080"  # Port 8081 on Windows port 8080 in lthe dbt container.
+    volumes:
+      - ./dbt:/usr/app/dbt
+    working_dir: /usr/app/dbt
+    environment:
+      DBT_PROFILES_DIR: /usr/app/dbt # Show dbt where to find profiles.yml
+      # PostgreSQL connection variables.
+      POSTGRES_HOST: ${POSTGRES_HOST}
+      POSTGRES_PORT: ${POSTGRES_PORT}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    command: >
+      sleep infinity
+
+  # ----------------------------------------------------------------------
+  # Dedicated dbt runtime for Snowflake transformations
+  # ----------------------------------------------------------------------
+  dbt-snowflake:
+    build:
+      context: .
+      dockerfile: ./dbt_snowflake/Dockerfile
+    container_name: dbt-snowflake
+    working_dir: /usr/app/dbt_snowflake
+
+    volumes:
+      # Mount the Snowflake dbt project
+      - ./dbt_snowflake:/usr/app/dbt_snowflake
+
+      # Mount RSA keys as read-only for secure authentication
+      - ./secrets/snowflake:/run/secrets/snowflake:ro
+
+      # Share the local data lake with the Snowflake runtime.
+      - ./lake:/lake
+
+      - ./snowflake:/opt/snowflake
+      - ./config:/opt/config
+
+    environment:
+      PYTHONPATH: /opt
+      DBT_PROFILES_DIR: /usr/app/dbt_snowflake/runtime
+      SNOWFLAKE_ACCOUNT: ${SNOWFLAKE_ACCOUNT}
+      SNOWFLAKE_USER: ${SNOWFLAKE_USER}
+      SNOWFLAKE_PRIVATE_KEY_PATH: ${SNOWFLAKE_PRIVATE_KEY_PATH}
+      SNOWFLAKE_ROLE: ${SNOWFLAKE_ROLE}
+      SNOWFLAKE_WAREHOUSE: ${SNOWFLAKE_WAREHOUSE}
+
+    command: sleep infinity
+
+  # -------------------------------------------------------------------
+  # Zookeeper Service
+  # -------------------------------------------------------------------
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+    volumes:
+      - zookeeper_data:/var/lib/zookeeper/data
+      - zookeeper_log:/var/lib/zookeeper/log
+
+  # -------------------------------------------------------------------
+  # KAFKA Services
+  # -------------------------------------------------------------------
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: kafka
+    depends_on:
+      - zookeeper
+    ports:
+      - "9092:9092"
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    environment:
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,PLAINTEXT_HOST://0.0.0.0:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+
+  kafka-init:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: kafka-init
+    depends_on:
+      - kafka
+
+    # Wait for Kafka to accept connections, then create the topic if it's not exist.
+    command:
+      - bash
+      - -c
+      - |
+        echo "Waiting for Kafka..."
+        until kafka-topics --bootstrap-server kafka:9092 --list >/dev/null 2>&1; do
+          sleep 2
+        done
+        kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic ecommerce_events --partitions 1 --replication-factor 1
+        echo "Kafka topic ecommerce_events is ready."
+    restart: "no"
+
+  # -------------------------------------------------------------------
+  # DATA INGESTION Service
+  # -------------------------------------------------------------------
+  ingestion:
+    build:
+      context: .
+      dockerfile: ./ingestion/Dockerfile
+    container_name: ingestion
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      KAFKA_BROKER: kafka:9092
+
+  # -------------------------------------------------------------------
+  # SPARK Services
+  # -------------------------------------------------------------------
+
+  # Master
+  spark:
+    image: apache/spark:3.5.1
+    container_name: spark
+    ports:
+      - "8080:8080"
+      - "7077:7077"
+    command: >
+      /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
+
+  # Spark worker Service
+  spark-worker:
+    image: apache/spark:3.5.1
+    container_name: spark-worker
+    depends_on:
+      - spark
+    environment:
+      SPARK_MASTER: spark://spark:7077
+      SPARK_WORKER_CORES: ${SPARK_WORKER_CORES}
+      SPARK_WORKER_MEMORY: ${SPARK_WORKER_MEMORY}
+    command: >
+      /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark:7077
+    volumes:
+      - ./lake:/lake
+
+  # Spark job Service
+  spark-job:
+    build:
+      context: .
+      dockerfile: ./spark/Dockerfile
+    container_name: spark-job
+    depends_on:
+      - spark
+      - spark-worker
+      - kafka
+    environment:
+      POSTGRES_HOST: ${POSTGRES_HOST}
+      POSTGRES_PORT: ${POSTGRES_PORT}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - ./lake:/lake
+      - ./tests:/opt/spark/tests
+    command: >
+      sleep infinity
+
+  # Bronze Streaming
+  # Reads events from Kafka and persists the raw/structured event stream into the Bronze layer.
+  bronze-stream:
+    image: data-engineering-ecommerce-spark-job
+    container_name: bronze-stream
+    depends_on:
+      spark:
+        condition: service_started
+      spark-worker:
+        condition: service_started
+      kafka-init:
+        condition: service_completed_successfully
+    volumes:
+      - ./lake:/lake
+    command: >
+      /opt/spark/bin/spark-submit
+      --master spark://spark:7077
+      --conf spark.cores.max=${SPARK_STREAM_MAX_CORES}
+      --conf spark.executor.cores=${SPARK_STREAM_EXECUTOR_CORES}
+      --conf spark.executor.memory=${SPARK_STREAM_EXECUTOR_MEMORY}
+      --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.1
+      /opt/spark/jobs/bronze_stream.py
+
+  # Silver Streaming
+  # Reads Bronze events, validates and cleans them, then writes the resulting stream into Silver layer.
+  silver-stream:
+    image: data-engineering-ecommerce-spark-job
+    container_name: silver-stream
+    depends_on:
+      - spark
+      - spark-worker
+      - bronze-stream
+    volumes:
+      - ./lake:/lake
+    command: >
+      /opt/spark/bin/spark-submit
+      --master spark://spark:7077
+      --conf spark.cores.max=${SPARK_STREAM_MAX_CORES}
+      --conf spark.executor.cores=${SPARK_STREAM_EXECUTOR_CORES}
+      --conf spark.executor.memory=${SPARK_STREAM_EXECUTOR_MEMORY}
+      --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.1
+      /opt/spark/jobs/silver_stream.py
+
+  # Gold Hourly Metrics Streaming
+  # Reads Silver events and produces hourly aggregated business metrics.
+  gold-hourly:
+    image: data-engineering-ecommerce-spark-job
+    container_name: gold-hourly
+    depends_on:
+      - spark
+      - spark-worker
+      - silver-stream
+    volumes:
+      - ./lake:/lake
+    command: >
+      /opt/spark/bin/spark-submit
+      --master spark://spark:7077
+      --conf spark.cores.max=${SPARK_STREAM_MAX_CORES}
+      --conf spark.executor.cores=${SPARK_STREAM_EXECUTOR_CORES}
+      --conf spark.executor.memory=${SPARK_STREAM_EXECUTOR_MEMORY}
+      --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.1
+      /opt/spark/jobs/hourly_metrics.py
+
+
+  # Gold Product Metrics Streaming
+  # Reads Silver events and produces business metrics aggregated by product.
+  gold-product:
+    image: data-engineering-ecommerce-spark-job
+    container_name: gold-product
+    depends_on:
+      - spark
+      - spark-worker
+      - silver-stream
+    volumes:
+      - ./lake:/lake
+    command: >
+      /opt/spark/bin/spark-submit
+      --master spark://spark:7077
+      --conf spark.cores.max=${SPARK_STREAM_MAX_CORES}
+      --conf spark.executor.cores=${SPARK_STREAM_EXECUTOR_CORES}
+      --conf spark.executor.memory=${SPARK_STREAM_EXECUTOR_MEMORY}
+      --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.1
+      /opt/spark/jobs/product_metrics.py
+
+
+  # Gold User Metrics Streaming
+  # Reads Silver events and produces aggregated business metrics per user.
+  gold-user:
+    image: data-engineering-ecommerce-spark-job
+    container_name: gold-user
+    depends_on:
+      - spark
+      - spark-worker
+      - silver-stream
+    volumes:
+      - ./lake:/lake
+    command: >
+      /opt/spark/bin/spark-submit
+      --master spark://spark:7077
+      --conf spark.cores.max=${SPARK_STREAM_MAX_CORES}
+      --conf spark.executor.cores=${SPARK_STREAM_EXECUTOR_CORES}
+      --conf spark.executor.memory=${SPARK_STREAM_EXECUTOR_MEMORY}
+      --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.1
+      /opt/spark/jobs/user_metrics.py
+
+  # -------------------------------------------------------------------
+  # AIRFLOW Services
+  # -------------------------------------------------------------------
+
+  # Airflow init
+  airflow-init:
+    image: apache/airflow:2.10.5-python3.10
+    container_name: airflow-init
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PYTHONPATH: /opt/airflow
+      # Connection to the PostgreSQL database used by Airflow to store its metadata: DAGs, tasks, runs, etc.
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:${POSTGRES_PORT}/${POSTGRES_DB}
+      AIRFLOW_UID: "50000" # Allows Airflow to use the correct UID inside the container.
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "False" # auto active dags
+      AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_WEBSERVER_SECRET_KEY}
+
+      # Airflow user configuration.
+      AIRFLOW_ADMIN_USERNAME: ${AIRFLOW_ADMIN_USERNAME}
+      AIRFLOW_ADMIN_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD}
+      AIRFLOW_ADMIN_FIRSTNAME: ${AIRFLOW_ADMIN_FIRSTNAME}
+      AIRFLOW_ADMIN_LASTNAME: ${AIRFLOW_ADMIN_LASTNAME}
+      AIRFLOW_ADMIN_EMAIL: ${AIRFLOW_ADMIN_EMAIL}
+
+    volumes:
+      - ./airflow/scripts:/opt/airflow/scripts:ro
+      - ./config:/opt/airflow/config
+
+    command: >
+      bash -c "
+      airflow db migrate &&
+      (
+        airflow users create --username ${AIRFLOW_ADMIN_USERNAME} --password ${AIRFLOW_ADMIN_PASSWORD} --firstname ${AIRFLOW_ADMIN_FIRSTNAME} --lastname ${AIRFLOW_ADMIN_LASTNAME} --role Admin --email ${AIRFLOW_ADMIN_EMAIL} || true
+      ) &&
+      python /opt/airflow/scripts/init_pools.py
+      "
+
+# Airflow webserver
+  airflow-webserver:
+    image: apache/airflow:2.10.5-python3.10
+    container_name: airflow-webserver
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    ports:
+      - "8082:8080"
+    environment:
+      PYTHONPATH: /opt/airflow
+      # Same metadata database as airflow-init.
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:${POSTGRES_PORT}/${POSTGRES_DB}
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false" # Disables the loading of example DAGs. This keeps our interface clean.
+      AIRFLOW__CORE__DEFAULT_TIMEZONE: UTC # Executes the DAGs using the UTC time zone.
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "False" # auto active dags
+      AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_WEBSERVER_SECRET_KEY}
+
+      # PostgreSQL variables used by Airflow and DockerOperator.
+      POSTGRES_HOST: ${POSTGRES_HOST}
+      POSTGRES_PORT: ${POSTGRES_PORT}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+
+      # Snowflake account credentials variables
+      SNOWFLAKE_ACCOUNT: ${SNOWFLAKE_ACCOUNT}
+      SNOWFLAKE_USER: ${SNOWFLAKE_USER}
+      SNOWFLAKE_PRIVATE_KEY_PATH: ${SNOWFLAKE_PRIVATE_KEY_PATH}
+      SNOWFLAKE_ROLE: ${SNOWFLAKE_ROLE}
+      SNOWFLAKE_WAREHOUSE: ${SNOWFLAKE_WAREHOUSE}
+
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags          # The project's DAGs will be stored here.
+      - ./airflow/logs:/opt/airflow/logs          # Airflow logs remain accessible from Windows.
+      - ./airflow/plugins:/opt/airflow/plugins            # plugins for dags script.
+      - ./config:/opt/airflow/config
+      - /var/run/docker.sock:/var/run/docker.sock # Gives Airflow access to the Docker daemon.
+    command: webserver
+
+# Airflow scheduler
+  airflow-scheduler:
+    image: apache/airflow:2.10.5-python3.10
+    container_name: airflow-scheduler
+    depends_on:
+      - airflow-init
+    environment:
+      PYTHONPATH: /opt/airflow
+      # Same metadata database as airflow-init.
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:${POSTGRES_PORT}/${POSTGRES_DB}
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false" # No example DAGs.
+      AIRFLOW__CORE__DEFAULT_TIMEZONE: UTC  # Default time zone.
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "False" # auto active dags
+      AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_WEBSERVER_SECRET_KEY}
+
+      # PostgreSQL variables used by Airflow and DockerOperator.
+      POSTGRES_HOST: ${POSTGRES_HOST}
+      POSTGRES_PORT: ${POSTGRES_PORT}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+
+      # Snowflake account credentials variables
+      SNOWFLAKE_ACCOUNT: ${SNOWFLAKE_ACCOUNT}
+      SNOWFLAKE_USER: ${SNOWFLAKE_USER}
+      SNOWFLAKE_PRIVATE_KEY_PATH: ${SNOWFLAKE_PRIVATE_KEY_PATH}
+      SNOWFLAKE_ROLE: ${SNOWFLAKE_ROLE}
+      SNOWFLAKE_WAREHOUSE: ${SNOWFLAKE_WAREHOUSE}
+      
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags            # The scheduler must have access to the same DAGs.
+      - ./airflow/logs:/opt/airflow/logs            # Logs produced by the tasks.
+      - ./airflow/plugins:/opt/airflow/plugins            # plugins for dags script.
+      - /var/run/docker.sock:/var/run/docker.sock   # Gives Airflow access to the Docker daemon.
+      - ./lake:/lake
+      - ./config:/opt/airflow/config
+    command: scheduler

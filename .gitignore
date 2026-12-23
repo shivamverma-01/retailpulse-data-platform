@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Env
+.env
+venv/
+
+# Data
+data/
+lake/
+
+# Logs
+*.log
+
+# Docker
+*.pid
+
+# IDE
+.vscode/
+.idea/
+
+# dbt
+dbt/logs/
+dbt/target/
+dbt/.user.yml
+
+# dbt snowflake
+dbt_snowflake/logs/
+dbt_snowflake/target/
+dbt_snowflake/runtime/.user.yml
+
+# Airflow generated files
+airflow/logs/
+airflow/__pycache__/
+airflow/dags/__pycache__/
+
+# Snowflake credentials
+secrets/

@@ -1,0 +1,234 @@
+For this Snowflake project, we will connect Snowflake to our existing pipeline (Spark Streaming).
+We will reuse the three Gold datasets already available in our project:
+- hourly_metrics
+- product_metrics
+- user_metrics
+
+Existing structure:
+lake/
+  bronze/
+  silver/
+  gold/
+    hourly_metrics/
+    product_metrics/
+    user_metrics/
+
+Target architecture:
+E-COMMERCE DATA PIPELINE : Kafka -> Spark -> Bronze -> Silver -> Gold --Parquet--> SNOWFLAKE -> ECOMMERCE_DB -> RAW -> STAGING (dbt) -> INTERMEDIATE (dbt) -> MARTS (dbt) -> POWER BI (next step)
+
+Our data lake:
+Get-ChildItem .\lake\gold\hourly_metrics -Filter *.parquet -File | Measure-Object  -> Count    : 51
+Get-ChildItem .\lake\gold\product_metrics -Filter *.parquet -File | Measure-Object -> Count    : 130
+Get-ChildItem .\lake\gold\user_metrics -Filter *.parquet -File | Measure-Object    -> Count    : 246
+
+Result analysis:
+| Dataset         | Number of Parquet files |
+|-----------------|------------------------:|
+| hourly_metrics  | 51                      |
+| product_metrics | 130                     |
+| user_metrics    | 246                     |
+| Total           | 427                     |
+|_________________|_________________________|
+
+Spark has generated multiple Parquet files throughout the processing because of how Structured Streaming works.
+This is not a problem. Snowflake can load multiple files simultaneously using COPY INTO.
+However, we will first consider consolidating the files with Spark to obtain three more compact Parquet datasets.
+
+We will use the existing stage ECOMMERCE_DB.RAW.ECOMMERCE_RAW_STAGE and organize the files as follows:
+
+ECOMMERCE_RAW_STAGE/
+│
+├── hourly_metrics/
+│   └── hourly_metrics.parquet
+│
+├── product_metrics/
+│   └── product_metrics.parquet
+│
+└── user_metrics/
+    └── user_metrics.parquet
+
+
+| Step | Task                                         |
+|------|----------------------------------------------|
+| 1    | Verify data volumes and schemas              |
+| 2    | Consolidate Parquet files using Spark        |
+| 3    | Transfer files to Snowflake                  |
+| 4    | Verify files using LIST                      |
+| 5    | Explore INFER_SCHEMA                         |
+| 6    | Create RAW tables                            |
+| 7    | Load data using COPY INTO                    |
+| 8    | Verify the loaded data                       |
+
+Actual data volume (total size in bytes of each dataset):
+
+(Get-ChildItem .\lake\gold\hourly_metrics -Filter *.parquet -File | Measure-Object -Property Length -Sum).Sum  -> 50236
+(Get-ChildItem .\lake\gold\product_metrics -Filter *.parquet -File | Measure-Object -Property Length -Sum).Sum -> 355807
+(Get-ChildItem .\lake\gold\user_metrics -Filter *.parquet -File | Measure-Object -Property Length -Sum).Sum    -> 694852
+
+Volume analysis:
+| Dataset         | Files    | Total size               |
+|-----------------|---------:|-------------------------:|
+| hourly_metrics  | 51       | 50,236 bytes (~49 KB)     |
+| product_metrics | 130      | 355,807 bytes (~347 KB)   |
+| user_metrics    | 246      | 694,852 bytes (~679 KB)   |
+| Total           | 427      | ~1.05 MB                 |
+
+We have 427 files for only approximately 1 MB of data!
+
+This is an interesting example of the Small Files problem in Big Data architectures.
+
+In a production environment, too many small files can lead to:
+- More read operations;
+- Increased metadata management overhead;
+- Reduced data processing performance.
+
+This is why we will first consolidate these files (Read the three Gold datasets, display their schemas, calculate their row counts, consolidate the files using coalesce(1), and write the new files to snowflake_export).
+
+The coalesce(1) function reduces the number of partitions to one before writing a single Parquet data file per dataset.
+
+Important: This approach is suitable for our small data volumes. For datasets containing several hundred GB of data, we would obviously not attempt to concentrate everything into a single partition.
+
+
+Our orchestration becomes:
+
+                  AIRFLOW
+                     |
+          ┌──────────┴──────────┐
+          |                     |
+ ecommerce_pipeline    snowflake_export_pipeline
+          |                     |
+    Check Gold             Check Gold
+          |                     |
+   PostgreSQL Gold       Spark Export Job
+          |                     |
+       dbt Run            Parquet Export
+          |                     |
+      dbt Test             Export Validation
+                                |
+                            Snowflake
+
+
+dbt + Snowflake!
+
+We will create an independent dbt project for Snowflake alongside the existing PostgreSQL project.
+
+data-engineering-ecommerce/
+│
+├── ingestion/
+│   ├── Dockerfile
+│   ├── requirements.txt
+│   └── main.py
+│
+├── spark/
+│   ├── jobs/
+│   └── ...
+│
+├── airflow/
+│   └── dags/
+│
+├── dbt/
+│   └── ...                  # Existing dbt project (PostgreSQL)
+│
+├── snowflake/
+│   ├── sql/
+│   │   ├── 01_database_setup.sql
+│   │   ├── 02_stages.sql
+│   │   ├── 03_file_formats.sql
+│   │   └── 04_load_data.sql
+│   │
+│   └── dbt_snowflake/
+│       ├── models/
+│       │   ├── sources.yml
+│       │   ├── schema.yml
+│       │   │
+│       │   ├── staging/
+│       │   │   ├── stg_hourly_metrics.sql
+│       │   │   ├── stg_product_metrics.sql
+│       │   │   └── stg_user_metrics.sql
+│       │   │
+│       │   ├── intermediate/
+│       │   │   ├── int_hourly_metrics.sql
+│       │   │   ├── int_product_metrics.sql
+│       │   │   └── int_user_metrics.sql
+│       │   │
+│       │   └── marts/
+│       │       ├── mart_hourly.sql
+│       │       ├── mart_product.sql
+│       │       └── mart_user.sql
+│       │
+│       ├── tests/
+│       │   ├── assert_unique_product_hour.sql
+│       │   ├── assert_unique_user_hour.sql
+│       │   ├── assert_non_negative_metrics.sql
+│       │   └── assert_event_counts_consistent.sql
+│       │
+│       ├── macros/
+│       ├── dbt_project.yml
+│       ├── dbt_projects_profiles.yml
+│       └── ...
+│
+├── lake/                    # Local data, not version-controlled
+│   ├── bronze/
+│   ├── silver/
+│   └── gold/
+│
+├── docker-compose.yml
+├── .gitignore
+└── README.md
+
+We will use dbt Projects on Snowflake. We will create a new workspace for our project using Git Workspace.
+
+We will create a Git workspace named: ecommerce_dbt_snowflake. We will connect it to the GitHub repository of our data-engineering-ecommerce project.
+
+With the Public repository option, Snowflake will be able to retrieve the code but will not be able to push modifications directly to GitHub. Therefore, we will continue using VS Code/Git for our commits and pushes.
+
+We will begin by configuring the Snowflake adapter, establishing the connection to ECOMMERCE_DB.RAW, and then creating our first SQL models.
+
+Next, we will progressively build the transformations, including tests and comments in the code.
+
+ECOMMERCE_DB
+│
+├── RAW
+│   ├── RAW_HOURLY_METRICS
+│   ├── RAW_PRODUCT_METRICS
+│   └── RAW_USER_METRICS
+│
+├── STAGING
+├── INTERMEDIATE
+└── MARTS
+
+Apply not_null tests to all fields in schema.yml.
+
+Then, implement custom tests:
+
+- Product + time-window uniqueness: A product must appear only once per time window.
+
+- User + time-window uniqueness: A user must appear only once per time window.
+
+- Non-negative metrics: Counts and amounts must never be negative (source metrics and calculated ratios from the three Intermediate models).
+
+- Event count consistency: Since each view, add-to-cart action, or purchase represents an event, these counts should never exceed the total number of events in their respective group.
+
+
+Orchestration with Airflow:
+
+1. Create a dedicated user and role in Snowflake for Airflow.
+
+2. Snowflake credentials: Generate a 2048-bit RSA private key to establish a connection between Snowflake and our local environment:
+
+    New-Item -ItemType Directory -Force -Path "secrets\snowflake"
+
+    python -c "from cryptography.hazmat.primitives.asymmetric import rsa; from cryptography.hazmat.primitives import serialization; from pathlib import Path; p=Path('secrets/snowflake'); key=rsa.generate_private_key(public_exponent=65537,key_size=2048); (p/'rsa_key.p8').write_bytes(key.private_bytes(serialization.Encoding.PEM,serialization.PrivateFormat.PKCS8,serialization.NoEncryption())); (p/'rsa_key.pub').write_bytes(key.public_key().public_bytes(serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo)); print('RSA key pair generated successfully.')"
+
+3. Create the dbt-snowflake service and verify the connection to Snowflake.
+
+4. Create a script that will send the Gold data to Snowflake:
+
+    1. Connect to Snowflake.
+    2. Generate an execution ID.
+    3. Upload the three Parquet files to the stage.
+    4. Create the three temporary tables.
+    5. Load the data.
+    6. Verify the row counts.
+
+5. Create the DAG script that will orchestrate the process from the Docker container.

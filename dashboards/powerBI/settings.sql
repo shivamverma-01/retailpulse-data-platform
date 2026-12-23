@@ -1,0 +1,9 @@
+-- Get params on snowsight to use for connecting PowerBI to Snowflake
+
+SELECT
+    CURRENT_ACCOUNT() AS ACCOUNT,
+    CURRENT_REGION() AS REGION,
+    CURRENT_WAREHOUSE() AS WAREHOUSE,
+    CURRENT_DATABASE() AS DATABASE,
+    CURRENT_SCHEMA() AS SCHEMA,
+    CURRENT_ROLE() AS ROLE;

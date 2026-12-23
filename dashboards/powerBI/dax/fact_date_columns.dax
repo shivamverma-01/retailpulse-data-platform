@@ -1,0 +1,36 @@
+/*
+    FACT TABLE DATE COLUMNS
+
+    Purpose:
+    Extract the calendar date from WINDOW_START.
+
+    These columns are used to establish relationships
+    between the fact tables and DIM_DATE.
+*/
+
+
+-- MART_HOURLY
+Date =
+DATE(
+    YEAR(MART_HOURLY[WINDOW_START]),
+    MONTH(MART_HOURLY[WINDOW_START]),
+    DAY(MART_HOURLY[WINDOW_START])
+)
+
+
+-- MART_PRODUCT
+Date =
+DATE(
+    YEAR(MART_PRODUCT[WINDOW_START]),
+    MONTH(MART_PRODUCT[WINDOW_START]),
+    DAY(MART_PRODUCT[WINDOW_START])
+)
+
+
+-- MART_USER
+Date =
+DATE(
+    YEAR(MART_USER[WINDOW_START]),
+    MONTH(MART_USER[WINDOW_START]),
+    DAY(MART_USER[WINDOW_START])
+)

@@ -1,0 +1,83 @@
+/*
+    DIM_DATE - Calendar Dimension
+
+    Purpose:
+    Create a centralized calendar dimension for the Power BI data model.
+
+    Source tables:
+    - MART_HOURLY
+    - MART_PRODUCT
+    - MART_USER
+
+    The calendar covers the minimum and maximum dates found
+    in the three analytical marts.
+
+    Granularity: One row per calendar day.
+*/
+
+DIM_DATE =
+
+-- Collect all distinct dates from the three analytical marts.
+-- WINDOW_START is a timestamp, so we extract only the date.
+VAR AllDates =
+    UNION(
+
+        -- Dates from hourly analytics
+        SELECTCOLUMNS(
+            MART_HOURLY,
+            "Date",
+            DATE(
+                YEAR(MART_HOURLY[WINDOW_START]),
+                MONTH(MART_HOURLY[WINDOW_START]),
+                DAY(MART_HOURLY[WINDOW_START])
+            )
+        ),
+
+        -- Dates from product analytics
+        SELECTCOLUMNS(
+            MART_PRODUCT,
+            "Date",
+            DATE(
+                YEAR(MART_PRODUCT[WINDOW_START]),
+                MONTH(MART_PRODUCT[WINDOW_START]),
+                DAY(MART_PRODUCT[WINDOW_START])
+            )
+        ),
+
+        -- Dates from user analytics
+        SELECTCOLUMNS(
+            MART_USER,
+            "Date",
+            DATE(
+                YEAR(MART_USER[WINDOW_START]),
+                MONTH(MART_USER[WINDOW_START]),
+                DAY(MART_USER[WINDOW_START])
+            )
+        )
+    )
+
+-- Generate a continuous calendar between the earliest
+-- and latest dates found in the source tables.
+RETURN
+
+    ADDCOLUMNS(
+        CALENDAR(
+            MINX(AllDates, [Date]),
+            MAXX(AllDates, [Date])
+        ),
+
+        -- Calendar attributes
+        "Year", YEAR([Date]),
+
+        -- Numeric month, useful for sorting
+        "Month Number", MONTH([Date]),
+
+        -- Month name
+        "Month", FORMAT([Date], "MMMM"),
+
+        -- Year and month identifier (e.g. 2026-11)
+        "Year-Month", FORMAT([Date], "YYYY-MM"),
+
+        -- Quarter identifier (e.g. T1, T2, T3, T4)
+        "Quarter", "T" & FORMAT([Date], "Q")
+    )

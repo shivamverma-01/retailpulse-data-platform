@@ -1,0 +1,509 @@
+-----------------------------------------------------------------------------------------------------------------------------------
+Mini-lesson: Gold vs Serving vs dbt
+-----------------------------------------------------------------------------------------------------------------------------------
+
+There are three different concepts here.
+
+Gold
+
+Our Gold layer is produced by Spark.
+
+Its objective is to transform Silver data into business metrics.
+
+For example:
+
+Silver -> Spark -> gold_product_metrics
+
+Spark performs tasks such as:
+time-based aggregation;
+event count calculations;
+revenue calculations;
+unique user calculations;
+conversion calculations.
+
+So, Gold = a business data product produced by our Spark pipeline.
+
+Serving
+
+Next, we published this data to PostgreSQL.
+
+Why?
+
+Because a dashboard or an API may not want to read Parquet files directly from /lake/gold.
+
+PostgreSQL provides an interface that consumers can use easily:
+
+Gold Parquet -> PostgreSQL -> consumers
+
+So, Serving = making data available to consumers.
+
+And dbt?
+
+dbt operates at a slightly different level.
+
+Its main role is to manage analytical SQL transformations.
+
+It allows us to say:
+
+"Using the data available in PostgreSQL, I want to build clean, tested and documented analytical models that depend on one another."
+
+For example:
+
+gold_product_metrics -> dbt staging -> dbt intermediate -> dbt marts -> Dashboard
+
+A very important concept: the Data Warehouse / Analytical Layer
+
+It is important to understand this distinction clearly as you learn.
+
+In a traditional architecture, dbt is often placed in the data warehouse:
+
+Sources -> Data Warehouse -> dbt -> Analytical models -> BI
+
+Examples of data warehouses and analytical SQL platforms:
+
+Snowflake
+BigQuery
+Databricks SQL
+Redshift
+
+In our local project, PostgreSQL temporarily serves as the analytical SQL platform.
+
+This is useful for your learning journey because the dbt concepts we will learn are largely transferable to Snowflake, which you want to learn next.
+
+
+-------------------------------------------------------------------------------------------------------------------------------------------------------
+Mini-lesson: The concept of "grain"
+-------------------------------------------------------------------------------------------------------------------------------------------------------
+
+This is probably one of the most important concepts in Data Engineering and Analytics Engineering.
+
+The grain answers the question: "What exactly does one row in this table represent?"
+
+gold_hourly_metrics
+Grain: one one-hour time window. Key: window_start + window_end
+
+For example:
+16:00 -> 17:00 = one row
+17:00 -> 18:00 = one row
+
+gold_product_metrics
+Grain: one product during one hourly window. Key: window_start + window_end + product_id
+
+For example:
+Product 9 + 16:00-17:00
+Product 11 + 16:00-17:00
+Product 16 + 16:00-17:00
+...
+
+gold_user_metrics
+Grain: one user during one hourly window. Key: window_start + window_end + user_id
+
+Why is the grain crucial when working with dbt?
+Because many analytical problems arise from using the wrong grain.
+
+Imagine we run:
+
+SELECT
+    product_id,
+    SUM(revenue)
+FROM gold_product_metrics
+GROUP BY product_id;
+
+This answers the question: What is the total revenue per product across the entire period?
+
+But if we run:
+
+SELECT
+    window_start,
+    SUM(revenue)
+FROM gold_product_metrics
+GROUP BY window_start;
+
+This answers the question: What is the revenue per hour?
+
+And if we run:
+
+SELECT
+    product_id,
+    window_start,
+    SUM(revenue)
+FROM gold_product_metrics
+GROUP BY product_id, window_start;
+
+We return almost to the original grain.
+
+The grain therefore determines how data should be aggregated.
+
+---------------------------------------------------------------------------------------------------------------------------------
+Now: Why dbt?
+---------------------------------------------------------------------------------------------------------------------------------
+
+We currently have:
+
+Spark Gold -> PostgreSQL -> tables ready for consumption
+
+But suppose the business requests:
+
+Executive Dashboard:
+    Total revenue
+    Number of orders
+    Average order value
+    Active users
+
+Product Dashboard:
+    Revenue per product
+    Top products
+    Conversion
+
+User Dashboard:
+    Revenue per user
+    Number of purchases
+    Distinct products
+
+We could write SQL queries directly in the dashboard.
+
+However, this quickly becomes:
+
+Dashboard
+   ├── SQL 1
+   ├── SQL 2
+   ├── SQL 3
+   ├── SQL 4
+   └── SQL 5
+
+The business logic then becomes scattered across multiple queries.
+
+With dbt:
+
+PostgreSQL -> dbt -> analytical models -> Dashboard
+
+The transformations are:
+    version-controlled using Git;
+    testable;
+    documentable;
+    reusable;
+    organized into dependencies.
+
+This is where dbt becomes valuable.
+
+
+---------------------------------------------------------------------------------------------------------------------------------------
+Mini-lesson: dbt - The 4 fundamental concepts
+---------------------------------------------------------------------------------------------------------------------------------------
+
+1. What is a dbt project?
+
+A dbt project is a data transformation project organized around SQL files, configuration, tests and documentation.
+
+"dbt allows you to structure, version-control, test and document SQL transformations in a data project."
+
+Conceptually:
+
+dbt project
+│
+├── models/       <- SQL transformations
+├── tests/        <- data quality checks
+├── macros/       <- reusable SQL logic
+├── seeds/        <- static data
+├── snapshots/    <- historical change tracking
+└── dbt_project.yml
+
+The central file is dbt_project.yml.
+Among other things, it tells dbt the name of the project and where to find its different components.
+
+
+2. source: Where does my data come from?
+
+A dbt source represents a table that already exists in our data system.
+
+In our case:
+
+PostgreSQL
+│
+├── gold_hourly_metrics
+├── gold_product_metrics
+└── gold_user_metrics
+
+These tables already exist.
+
+We will therefore declare them as sources in dbt.
+
+Conceptually:
+
+sources:
+  - name: serving
+    tables:
+      - name: gold_hourly_metrics
+      - name: gold_product_metrics
+      - name: gold_user_metrics
+
+Then dbt can reference:
+
+{{ source('serving', 'gold_hourly_metrics') }}
+
+Why not simply write:
+
+SELECT *
+FROM gold_hourly_metrics
+
+Because source() allows dbt to explicitly identify where the data comes from.
+
+Among other benefits, this makes it possible to build data lineage and add checks on the sources.
+
+
+3. model: A transformation managed by dbt
+
+A dbt model is generally a SQL file.
+
+For example:
+
+models/staging/stg_product_metrics.sql
+
+Containing:
+
+SELECT
+    product_id,
+    window_start,
+    window_end,
+    revenue
+FROM ...
+
+dbt transforms this SQL into a PostgreSQL object according to the selected materialization.
+
+For example:
+
+dbt SQL -> PostgreSQL table
+
+Or:
+
+dbt SQL -> PostgreSQL view
+
+This is a very important distinction.
+
+
+4. ref(): The key concept in dbt
+
+"ref() allows you to reference another dbt model. It also enables dbt to understand dependencies between models so that it can build data lineage and execute transformations in the correct order."
+
+Imagine:
+
+stg_product_metrics -> int_product_metrics -> mart_product_performance
+
+In the final model, we would not write:
+
+FROM int_product_metrics
+
+Instead, we use:
+
+FROM {{ ref('int_product_metrics') }}
+
+dbt then understands that:
+
+mart_product_performance depends on int_product_metrics.
+
+It can therefore automatically build the DAG:
+
+source -> staging -> intermediate -> mart
+
+This is one of the most important concepts in dbt.
+
+Pay attention to this important distinction:
+
+source() ≠ ref()
+
+| Function | Used to                                  |
+| -------- | ---------------------------------------- |
+| source() | Reference a table external to dbt        |
+| ref()    | Reference another dbt model              |
+
+
+--------------------------------------------------------------------------------------------------------------------------------------------------------
+profiles.yml: How does dbt connect to PostgreSQL?
+--------------------------------------------------------------------------------------------------------------------------------------------------------
+
+The dbt project contains the transformation logic, but dbt needs to know: "On which database should I execute my models?"
+
+That is the role of the profile.
+
+Conceptually: dbt_project.yml --project--> dbt --connection--> profiles.yml ----> PostgreSQL
+
+A profile contains information such as host, port, user, password, database and schema.
+
+
+-------------------------------------------------------------------------------------------------------------------------------------------------------
+Mini-lesson: dbt_project.yml
+-------------------------------------------------------------------------------------------------------------------------------------------------------
+
+dbt_project.yml is the configuration file for the dbt project.
+
+It does not contain the PostgreSQL connection information. That is stored in profiles.yml.
+
+An easy way to remember:
+
+dbt_project.yml -> "How is my dbt project organized?"
+profiles.yml    -> "Where is my database?"
+
+The two files:
+
+dbt/
+│
+├── dbt_project.yml  <- project configuration
+├── profiles.yml     <- PostgreSQL connection
+│
+└── models/          <- our SQL transformations
+
+--------------------------------------------------------------------------------------------------------------------------------------------------------
+Materialization
+--------------------------------------------------------------------------------------------------------------------------------------------------------
+
+Materialization tells dbt how to materialize the result of a model in the database.
+
+The main types are: view, table, incremental, ephemeral
+
+When we use the following setting in dbt_project.yml: +materialized: view
+
+And if we have: models/staging/stg_product_metrics.sql
+
+dbt creates the corresponding PostgreSQL VIEW.
+
+---------------------------------------------------------------------------------------------------------------------------------------------------------
+Mini-lesson: source()
+---------------------------------------------------------------------------------------------------------------------------------------------------------
+
+In our architecture, these tables:
+
+public.gold_hourly_metrics
+public.gold_product_metrics
+public.gold_user_metrics
+
+already exist in PostgreSQL. Therefore, they are not created by dbt.
+
+We declare them as external sources:
+
+PostgreSQL
+└── public
+    ├── gold_hourly_metrics   <- dbt source
+    ├── gold_product_metrics  <- dbt source
+    └── gold_user_metrics     <- dbt source
+
+Then, in a dbt model, instead of writing:
+
+SELECT *
+FROM public.gold_hourly_metrics
+
+we write:
+
+SELECT *
+FROM {{ source('serving', 'gold_hourly_metrics') }}
+
+This is important because:
+
+dbt knows where the data originates;
+dbt builds data lineage;
+sources can be tested;
+we avoid hardcoding table names everywhere;
+this is the standard way to connect dbt to existing tables.
+
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+Mini-lesson: Why do we need a staging layer?
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+
+Our serving layer currently contains:
+
+public.gold_hourly_metrics
+public.gold_product_metrics
+public.gold_user_metrics
+
+These tables are already usable, but they come from Spark processing. dbt allows us to build a clean SQL layer on top of them.
+
+The staging layer is generally used to:
+
+standardize names;
+select useful columns;
+resolve minor formatting inconsistencies;
+perform simple transformations;
+provide a clean interface for the subsequent layers.
+
+Complex business logic is normally kept out of the staging layer.
+
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+source() vs ref(): A fundamental distinction
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+
+This is an important distinction to master.
+
+source() is used to reference a table that exists outside dbt: {{ source('serving', 'gold_hourly_metrics') }}
+
+In our case: Spark -> PostgreSQL -> gold_hourly_metrics -> source()
+
+ref() is used to reference another dbt model: {{ ref('stg_hourly_metrics') }}
+
+For example, later: source -> stg_hourly_metrics -> int_hourly_metrics -> fct_hourly_metrics
+
+The intermediate model could contain:
+
+SELECT *
+FROM {{ ref('stg_hourly_metrics') }}
+
+dbt then automatically understands:
+
+stg_hourly_metrics -> int_hourly_metrics
+
+This is what allows dbt to build the DAG and data lineage.
+
+A simple way to remember:
+
+source() = data entering dbt.
+ref() = a dbt model depending on another dbt model.
+
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+Mini-lesson: dbt tests
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+
+A dbt test is simply an assertion: "This property must always be true for my data."
+
+A dbt test answers a question such as: "Does this data satisfy the expected rule?"
+
+Examples include:
+
+    - not_null -> a column must not contain NULL values
+    - unique -> every value in a column must be unique
+    - accepted_values -> a column must only contain specific values
+    - custom SQL tests -> for more complex business rules
+
+For example:
+
+tests:
+  - not_null
+
+means that no NULL values are allowed.
+
+tests:
+  - unique
+
+means that no duplicate values are allowed.
+
+SELECT *
+FROM analytics.mart_product_performance
+WHERE revenue < 0
+
+If it returns 0 rows -> the test passes.
+If it returns n rows, representing n records with revenue < 0 -> the test fails.
+
+dbt automatically runs the SQL queries required to check these constraints.
+
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+Mini-lesson: Why document data with dbt?
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+
+dbt documentation allows us to describe:
+
+the models;
+the columns;
+the role of each layer;
+the sources;
+the relationships between models.
+
+Most importantly, dbt automatically builds data lineage based on source() and ref().
+
+-----------------------------------------------------------------------------------------------------------------------------------------------------
